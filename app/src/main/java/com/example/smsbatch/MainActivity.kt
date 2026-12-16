@@ -4,13 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -51,12 +50,12 @@ class MainActivity : Activity() {
     private lateinit var simInfo: TextView
     private lateinit var prefs: SharedPreferences
 
-    private data class SendTask(val sms: ParsedSms, val slot: Int = -1)
+    private data class SendTask(val sms: ParsedSms, val slot: Int = -1, val draft: DraftItem? = null)
 
     private val items = mutableListOf<ParsedSms>()
     private val drafts = mutableListOf<DraftItem>()
     private var sendQueue = ArrayDeque<SendTask>()
-    private var pendingSendList: List<ParsedSms> = emptyList()
+    private var pendingTasks: List<SendTask> = emptyList()
     private var sending = false
     private var isTestSend = false
     private var submitted = 0
@@ -64,28 +63,11 @@ class MainActivity : Activity() {
     private var nextRecordId = System.currentTimeMillis()
     private val handler = Handler(Looper.getMainLooper())
 
-    private val sentReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val id = intent.getLongExtra(EXTRA_RECORD_ID, -1L)
-            if (id < 0L) return
-            val status = if (resultCode == Activity.RESULT_OK) {
-                "已送达 " + SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-            } else {
-                val reason = smsError(resultCode)
-                toast("发送失败：$reason，可换「默认卡」或另一张卡重试")
-                "发送失败：$reason"
-            }
-            updateRecordStatus(id, status)
-        }
-    }
-
     companion object {
         private const val REQ_SEND_SMS = 1001
         private const val REQ_PHONE_STATE = 1002
         private const val KEY_RECORDS = "send_records"
         private const val MAX_RECORDS = 200
-        private const val ACTION_SMS_SENT = "com.example.smsbatch.SMS_SENT"
-        private const val EXTRA_RECORD_ID = "record_id"
         private const val KEY_INPUT = "session_input"
         private const val KEY_ITEMS = "session_items"
         private const val KEY_DRAFTS = "session_drafts"
@@ -110,13 +92,6 @@ class MainActivity : Activity() {
         simInfo = findViewById(R.id.simInfo)
         prefs = getSharedPreferences("sms_batch", Context.MODE_PRIVATE)
 
-        val filter = IntentFilter(ACTION_SMS_SENT)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(sentReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(sentReceiver, filter)
-        }
-
         if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
             loadSimInfo()
         } else {
@@ -124,7 +99,7 @@ class MainActivity : Activity() {
         }
 
         findViewById<Button>(R.id.btnParse).setOnClickListener { parseAndRender() }
-        findViewById<Button>(R.id.btnSend).setOnClickListener { confirmAndSend() }
+        findViewById<Button>(R.id.btnSend).setOnClickListener { confirmBatchSend() }
         findViewById<Button>(R.id.btnDraft).setOnClickListener { generateDrafts() }
         findViewById<Button>(R.id.btnRecords).setOnClickListener { showRecords() }
         findViewById<Button>(R.id.btnTest).setOnClickListener { showTestDialog() }
@@ -139,11 +114,6 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
-        try {
-            unregisterReceiver(sentReceiver)
-        } catch (e: Exception) {
-            // 未注册时忽略
-        }
         super.onDestroy()
     }
 
@@ -181,9 +151,7 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     TelephonyManager.SIM_STATE_UNKNOWN
                 }
-                if (state != TelephonyManager.SIM_STATE_READY) {
-                    return "卡${slot + 1}未就绪"
-                }
+                if (state != TelephonyManager.SIM_STATE_READY) return "卡${slot + 1}未就绪"
             }
         }
         if (subscriptionForSlot(slot) == null) return "卡${slot + 1}无可用订阅"
@@ -235,12 +203,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun smsError(code: Int): String = when (code) {
-        SmsManager.RESULT_ERROR_GENERIC_FAILURE -> "通用失败"
-        SmsManager.RESULT_ERROR_NO_SERVICE -> "无服务"
-        SmsManager.RESULT_ERROR_NULL_PDU -> "PDU 为空"
-        SmsManager.RESULT_ERROR_RADIO_OFF -> "无线电关闭"
-        else -> "错误码 $code"
+    private fun intervalSeconds(): Int {
+        return (intervalEdit.text.toString().toIntOrNull() ?: 3).coerceIn(0, 600)
     }
 
     private fun parseAndRender() {
@@ -269,7 +233,7 @@ class MainActivity : Activity() {
         summary.text = if (items.isEmpty()) {
             "未识别到电话号码，请检查内容格式"
         } else {
-            "已解析 ${items.size} 条短信，勾选后可编辑并选择发送方式"
+            "已解析 ${items.size} 条，点每条的「存草稿」加入草稿区"
         }
         saveSession()
     }
@@ -307,11 +271,6 @@ class MainActivity : Activity() {
             )
         }
 
-        val check = CheckBox(this).apply {
-            isChecked = item.selected
-            setOnCheckedChangeListener { _, checked -> item.selected = checked }
-        }
-
         val phoneEdit = EditText(this).apply {
             setText(item.phone)
             hint = "电话号码"
@@ -323,7 +282,7 @@ class MainActivity : Activity() {
             addTextChangedListener(watch { item.phone = it.trim() })
         }
 
-        val draftOne = Button(this).apply {
+        val addBtn = Button(this).apply {
             text = "存草稿"
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(
@@ -333,9 +292,8 @@ class MainActivity : Activity() {
             setOnClickListener { addDraft(item.phone, item.content) }
         }
 
-        head.addView(check)
         head.addView(phoneEdit)
-        head.addView(draftOne)
+        head.addView(addBtn)
         card.addView(head)
 
         card.addView(EditText(this).apply {
@@ -363,101 +321,281 @@ class MainActivity : Activity() {
         override fun afterTextChanged(s: Editable?) { onChange(s?.toString() ?: "") }
     }
 
-    private fun intervalSeconds(): Int {
-        return (intervalEdit.text.toString().toIntOrNull() ?: 3).coerceIn(0, 600)
+    private fun addDraft(phone: String, content: String) {
+        drafts.add(DraftItem(phone, content))
+        renderDrafts()
+        saveSession()
+        toast("已存为草稿")
     }
 
-    private fun confirmAndSend() {
+    private fun generateDrafts() {
+        val selected = items.filter { it.selected }
+        if (selected.isEmpty()) {
+            toast("请先勾选要生成草稿的短信")
+            return
+        }
+        selected.forEach { drafts.add(DraftItem(it.phone, it.content)) }
+        renderDrafts()
+        saveSession()
+        toast("已生成 ${selected.size} 条草稿")
+    }
+
+    private fun renderDrafts() {
+        draftTitle.text = "短信草稿（${drafts.size}，已发 ${drafts.count { it.sent }}）"
+        draftListContainer.removeAllViews()
+        drafts.forEachIndexed { index, draft ->
+            draftListContainer.addView(buildDraftView(index, draft))
+        }
+    }
+
+    private fun buildDraftView(index: Int, draft: DraftItem): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_card)
+            setPadding(14, 10, 14, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 10 }
+        }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val check = CheckBox(this).apply {
+            isChecked = draft.selected
+            setOnCheckedChangeListener { _, checked -> draft.selected = checked }
+        }
+
+        val label = TextView(this).apply {
+            val status = when {
+                draft.sentVia == "app" -> "（已发送）"
+                draft.sentVia == "system" -> "（已跳转）"
+                else -> ""
+            }
+            text = "草稿 ${index + 1} $status"
+            textSize = 13f
+            setTextColor(resources.getColor(R.color.text))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        head.addView(check)
+        head.addView(label)
+        card.addView(head)
+
+        card.addView(EditText(this).apply {
+            setText(draft.phone)
+            hint = "电话号码"
+            inputType = InputType.TYPE_CLASS_PHONE
+            textSize = 14f
+            setTextColor(resources.getColor(R.color.text))
+            background = null
+            addTextChangedListener(watch { draft.phone = it.trim() })
+        })
+
+        card.addView(EditText(this).apply {
+            setText(draft.content)
+            hint = "短信内容"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            textSize = 13f
+            setTextColor(resources.getColor(R.color.text))
+            setBackgroundResource(R.drawable.bg_input)
+            setPadding(10, 8, 10, 8)
+            minLines = 2
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 4 }
+            addTextChangedListener(watch { draft.content = it })
+        })
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = 8 }
+        }
+
+        val sendBtn = Button(this).apply {
+            text = if (draft.sentVia == "app") "已发送" else "发送"
+            textSize = 12f
+            setBackgroundResource(if (draft.sent) R.drawable.bg_sent_button else R.drawable.bg_primary_button)
+            setTextColor(if (draft.sent) resources.getColor(R.color.hint) else resources.getColor(android.R.color.white))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                if (draft.sent) {
+                    toast("该草稿已发送过")
+                } else {
+                    sendDraftInApp(draft)
+                }
+            }
+        }
+
+        val jumpBtn = Button(this).apply {
+            text = if (draft.sentVia == "system") "已跳转" else "跳转发送"
+            textSize = 12f
+            setBackgroundResource(if (draft.sent) R.drawable.bg_sent_button else R.drawable.bg_secondary_button)
+            setTextColor(if (draft.sent) resources.getColor(R.color.hint) else resources.getColor(R.color.primary))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = 6
+                rightMargin = 6
+            }
+            setOnClickListener {
+                if (draft.sent) {
+                    toast("该草稿已发送过")
+                } else {
+                    jumpSendDraft(draft)
+                }
+            }
+        }
+
+        val delBtn = Button(this).apply {
+            text = "删除"
+            textSize = 12f
+            setBackgroundResource(R.drawable.bg_sent_button)
+            setTextColor(resources.getColor(R.color.hint))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                if (index < drafts.size) drafts.removeAt(index)
+                renderDrafts()
+                saveSession()
+            }
+        }
+
+        row.addView(sendBtn)
+        row.addView(jumpBtn)
+        row.addView(delBtn)
+        card.addView(row)
+
+        return card
+    }
+
+    private fun sendDraftInApp(draft: DraftItem) {
         if (sending) {
             toast("正在发送中，请稍候")
             return
         }
-        val selected = items.filter { it.selected }
-        if (selected.isEmpty()) {
-            toast("请先勾选要发送的短信")
+        if (draft.phone.isBlank() || draft.content.isBlank()) {
+            toast("号码或内容不能为空")
             return
         }
-
-        val mobiles = selected.filter { SmsParser.isMobile(it.phone) }
-        val landlines = selected.filter { !SmsParser.isMobile(it.phone) }
-        val message = StringBuilder()
-        message.append("通过${selectedSimLabel()}向 ${mobiles.size} 个手机号发送，每条间隔 ${intervalSeconds()} 秒。")
-        if (landlines.isNotEmpty()) {
-            message.append("\n\n其中 ${landlines.size} 个固话号码不会直接发送，请存为草稿后处理。")
+        if (!SmsParser.isMobile(draft.phone)) {
+            toast("固话通常无法接收短信，请用「跳转发送」")
+            return
         }
-        message.append("\n请确认号码和内容无误。")
+        val slot = selectedSlot()
+        if (slot >= 0) {
+            val issue = simIssue(slot)
+            if (issue != null) {
+                toast("$issue，请换卡或改用默认卡")
+                return
+            }
+        }
+        queueSend(listOf(SendTask(ParsedSms(draft.phone, draft.content), -1, draft)))
+    }
 
+    private fun jumpSendDraft(draft: DraftItem) {
+        if (draft.phone.isBlank() || draft.content.isBlank()) {
+            toast("号码或内容不能为空")
+            return
+        }
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("smsto:${draft.phone}")
+            putExtra("sms_body", draft.content)
+        }
+        try {
+            startActivity(intent)
+            draft.sent = true
+            draft.sentVia = "system"
+            saveRecord(draft.phone, draft.content, "已跳转系统短信，请在系统短信中发送")
+            renderDrafts()
+            saveSession()
+            toast("已跳转，请在系统短信中确认发送")
+        } catch (e: ActivityNotFoundException) {
+            toast("未找到系统短信应用")
+        }
+    }
+
+    private fun confirmBatchSend() {
+        if (sending) {
+            toast("正在发送中，请稍候")
+            return
+        }
+        val targets = drafts.filter { it.selected && !it.sent }
+        if (targets.isEmpty()) {
+            toast("请先勾选未发送的草稿")
+            return
+        }
+        val slot = selectedSlot()
+        if (slot >= 0) {
+            val issue = simIssue(slot)
+            if (issue != null) {
+                toast("$issue，请换卡或改用默认卡")
+                return
+            }
+        }
+        val landlines = targets.count { !SmsParser.isMobile(it.phone) }
+        val message = StringBuilder()
+        message.append("通过${selectedSimLabel()}发送勾选的 ${targets.size} 条草稿，间隔 ${intervalSeconds()} 秒。")
+        if (landlines > 0) message.append("\n其中 $landlines 条固话将跳过，请用跳转发送。")
         AlertDialog.Builder(this)
             .setTitle("确认发送")
             .setMessage(message.toString())
             .setPositiveButton("确认发送") { _, _ ->
-                landlines.forEach { saveRecord(it.phone, it.content, "固话已跳过，请用草稿", nextId()) }
+                val mobiles = targets.filter { SmsParser.isMobile(it.phone) }
                 if (mobiles.isEmpty()) {
-                    toast("没有可直发的手机号，固话请存为草稿")
+                    toast("没有可发送的手机号，固话请用跳转发送")
                 } else {
-                    startSend(mobiles)
+                    queueSend(mobiles.map { SendTask(ParsedSms(it.phone, it.content), -1, it) })
                 }
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun startSend(list: List<ParsedSms>) {
+    private fun queueSend(tasks: List<SendTask>) {
         if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
-            pendingSendList = list.toList()
+            pendingTasks = tasks
             requestPermissions(arrayOf(Manifest.permission.SEND_SMS), REQ_SEND_SMS)
             return
         }
-        sendQueue = ArrayDeque(list.map { SendTask(it) })
+        sendQueue = ArrayDeque(tasks)
         submitted = 0
         failed = 0
         sending = true
-        isTestSend = false
         sendNext()
-    }
-
-    private fun sentPendingIntent(id: Long): PendingIntent {
-        val broadcast = Intent(ACTION_SMS_SENT).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_RECORD_ID, id)
-        }
-        return PendingIntent.getBroadcast(
-            this,
-            (id % Int.MAX_VALUE).toInt(),
-            broadcast,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
     }
 
     private fun sendNext() {
         val task = sendQueue.removeFirstOrNull()
         if (task == null) {
             sending = false
-            val message = if (isTestSend) {
-                "测试完成：已提交 $submitted 条，请查看收到短信的来源号码"
-            } else {
-                "已提交 $submitted 条，失败 $failed 条；送达结果会更新到记录"
-            }
+            val message = "完成：成功提交 $submitted 条，失败 $failed 条"
             summary.text = message
             toast(message)
+            renderDrafts()
             return
         }
 
         val item = task.sms
         val slot = if (task.slot >= 0) task.slot else selectedSlot()
-        val id = nextId()
         if (slot >= 0) {
             val issue = simIssue(slot)
             if (issue != null) {
                 failed++
-                saveRecord(item.phone, item.content, "卡${slot + 1}：$issue，已跳过", id)
-                toast("卡${slot + 1}：$issue，已跳过，请换卡后重试")
+                saveRecord(item.phone, item.content, "卡${slot + 1}：$issue，已跳过")
                 handler.postDelayed({ sendNext() }, intervalSeconds() * 1000L)
                 return
             }
         }
 
-        val callback = sentPendingIntent(id)
         val status = try {
             if (item.phone.isBlank()) throw IllegalArgumentException("号码为空")
             if (item.content.isBlank()) throw IllegalArgumentException("内容为空")
@@ -468,22 +606,25 @@ class MainActivity : Activity() {
             }
             val parts = manager.divideMessage(item.content)
             if (parts.size <= 1) {
-                manager.sendTextMessage(item.phone, null, item.content, callback, null)
+                manager.sendTextMessage(item.phone, null, item.content, null, null)
             } else {
-                val callbacks = ArrayList<PendingIntent>()
-                repeat(parts.size) { callbacks.add(callback) }
-                manager.sendMultipartTextMessage(item.phone, null, parts, callbacks, null)
+                manager.sendMultipartTextMessage(item.phone, null, parts, null, null)
             }
             submitted++
-            "已提交"
+            task.draft?.let {
+                it.sent = true
+                it.sentVia = "app"
+            }
+            renderDrafts()
+            "已提交（${selectedSimLabel()}）"
         } catch (e: Exception) {
             failed++
-            toast("提交失败：${e.message ?: "未知错误"}，可换卡重试")
             "提交失败：${e.message ?: "未知错误"}"
         }
 
-        saveRecord(item.phone, item.content, status, id)
-        summary.text = "发送中：已提交 $submitted 条，失败 $failed 条，剩余 ${sendQueue.size} 条"
+        saveRecord(item.phone, item.content, status)
+        summary.text = "发送中：成功 $submitted 条，失败 $failed 条，剩余 ${sendQueue.size} 条"
+        saveSession()
         handler.postDelayed({ sendNext() }, intervalSeconds() * 1000L)
     }
 
@@ -496,12 +637,11 @@ class MainActivity : Activity() {
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         when (requestCode) {
             REQ_SEND_SMS -> {
-                if (granted) {
-                    val list = pendingSendList
-                    pendingSendList = emptyList()
-                    if (list.isNotEmpty()) startSend(list)
-                } else {
-                    pendingSendList = emptyList()
+                val list = pendingTasks
+                pendingTasks = emptyList()
+                if (granted && list.isNotEmpty()) {
+                    queueSend(list)
+                } else if (!granted) {
                     toast("未获得短信权限，无法直接发送")
                 }
             }
@@ -513,11 +653,11 @@ class MainActivity : Activity() {
 
     private fun nextId(): Long = nextRecordId++
 
-    private fun saveRecord(phone: String, content: String, status: String, id: Long) {
+    private fun saveRecord(phone: String, content: String, status: String) {
         try {
             val array = JSONArray(prefs.getString(KEY_RECORDS, "[]") ?: "[]")
             val obj = JSONObject().apply {
-                put("id", id)
+                put("id", nextId())
                 put("phone", phone)
                 put("time", SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date()))
                 put("status", status)
@@ -527,25 +667,7 @@ class MainActivity : Activity() {
             while (array.length() > MAX_RECORDS) array.remove(0)
             prefs.edit().putString(KEY_RECORDS, array.toString()).apply()
         } catch (e: Exception) {
-            // 记录失败不影响短信发送
-        }
-    }
-
-    private fun updateRecordStatus(id: Long, status: String) {
-        try {
-            val array = JSONArray(prefs.getString(KEY_RECORDS, "[]") ?: "[]")
-            var updated = false
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                if (obj.optLong("id", -1L) == id) {
-                    obj.put("status", status)
-                    updated = true
-                    break
-                }
-            }
-            if (updated) prefs.edit().putString(KEY_RECORDS, array.toString()).apply()
-        } catch (e: Exception) {
-            // 忽略
+            // 记录失败不影响发送
         }
     }
 
@@ -590,10 +712,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("测试发送")
-            .setMessage(
-                "将分别尝试用已检测到的 SIM 卡各发一条测试短信。" +
-                    "收到后查看短信来源号码，即可确认实际从哪张卡发出。"
-            )
+            .setMessage("将分别尝试用已检测到的 SIM 卡各发一条测试短信，收到后查看来源号码即可确认实际发卡。")
             .setView(edit)
             .setPositiveButton("开始测试") { _, _ ->
                 val phone = edit.text.toString().trim()
@@ -621,147 +740,10 @@ class MainActivity : Activity() {
             toast("未检测到可用 SIM 卡")
             return
         }
-        sendQueue = ArrayDeque(slots.map { slot ->
-            SendTask(
-                ParsedSms(phone, "[短信测试] 请求从卡${slot + 1}发送，请查看来源号码"),
-                slot
-            )
+        queueSend(slots.map { slot ->
+            SendTask(ParsedSms(phone, "[短信测试] 请求从卡${slot + 1}发送，请查看来源号码"), slot)
         })
-        submitted = 0
-        failed = 0
-        sending = true
         isTestSend = true
-        sendNext()
-    }
-
-    private fun addDraft(phone: String, content: String) {
-        drafts.add(DraftItem(phone, content))
-        renderDrafts()
-        saveSession()
-        toast("已存为草稿")
-    }
-
-    private fun generateDrafts() {
-        val selected = items.filter { it.selected }
-        if (selected.isEmpty()) {
-            toast("请先勾选要生成草稿的短信")
-            return
-        }
-        selected.forEach { drafts.add(DraftItem(it.phone, it.content)) }
-        renderDrafts()
-        saveSession()
-        toast("已生成 ${selected.size} 条草稿")
-    }
-
-    private fun renderDrafts() {
-        draftTitle.text = "短信草稿（${drafts.size}）"
-        draftListContainer.removeAllViews()
-        drafts.forEachIndexed { index, draft ->
-            draftListContainer.addView(buildDraftView(index, draft))
-        }
-    }
-
-    private fun buildDraftView(index: Int, draft: DraftItem): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_card)
-            setPadding(14, 12, 14, 12)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 10 }
-        }
-
-        card.addView(TextView(this).apply {
-            text = "草稿 ${index + 1}"
-            textSize = 12f
-            setTextColor(resources.getColor(R.color.hint))
-        })
-
-        card.addView(EditText(this).apply {
-            setText(draft.phone)
-            hint = "电话号码"
-            inputType = InputType.TYPE_CLASS_PHONE
-            textSize = 15f
-            setTextColor(resources.getColor(R.color.text))
-            background = null
-            addTextChangedListener(watch { draft.phone = it.trim() })
-        })
-
-        card.addView(EditText(this).apply {
-            setText(draft.content)
-            hint = "短信内容"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            textSize = 14f
-            setTextColor(resources.getColor(R.color.text))
-            setBackgroundResource(R.drawable.bg_input)
-            setPadding(10, 8, 10, 8)
-            minLines = 2
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 6 }
-            addTextChangedListener(watch { draft.content = it })
-        })
-
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 8 }
-        }
-
-        row.addView(Button(this).apply {
-            text = "发送"
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { confirmSendDraft(draft) }
-        })
-
-        row.addView(Button(this).apply {
-            text = "删除"
-            textSize = 13f
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
-            setOnClickListener {
-                if (index < drafts.size) drafts.removeAt(index)
-                renderDrafts()
-                saveSession()
-            }
-        })
-
-        card.addView(row)
-        return card
-    }
-
-    private fun confirmSendDraft(draft: DraftItem) {
-        if (sending) {
-            toast("正在发送中，请稍候")
-            return
-        }
-        if (draft.phone.isBlank() || draft.content.isBlank()) {
-            toast("号码或内容不能为空")
-            return
-        }
-        val message = if (SmsParser.isMobile(draft.phone)) {
-            "通过${selectedSimLabel()}发送到 ${draft.phone}\n\n${draft.content.take(60)}"
-        } else {
-            "固话通常无法接收短信，仍要尝试发送到 ${draft.phone} 吗？\n\n${draft.content.take(60)}"
-        }
-        AlertDialog.Builder(this)
-            .setTitle("发送草稿")
-            .setMessage(message)
-            .setPositiveButton("发送") { _, _ ->
-                startSend(listOf(ParsedSms(draft.phone, draft.content, true)))
-            }
-            .setNegativeButton("取消", null)
-            .show()
     }
 
     private fun saveSession() {
@@ -779,6 +761,9 @@ class MainActivity : Activity() {
                 draftsArray.put(JSONObject().apply {
                     put("phone", draft.phone)
                     put("content", draft.content)
+                    put("selected", draft.selected)
+                    put("sent", draft.sent)
+                    put("sentVia", draft.sentVia)
                 })
             }
             prefs.edit()
@@ -811,7 +796,15 @@ class MainActivity : Activity() {
             val draftsArray = JSONArray(prefs.getString(KEY_DRAFTS, "[]") ?: "[]")
             for (i in 0 until draftsArray.length()) {
                 val obj = draftsArray.getJSONObject(i)
-                drafts.add(DraftItem(obj.optString("phone"), obj.optString("content")))
+                drafts.add(
+                    DraftItem(
+                        obj.optString("phone"),
+                        obj.optString("content"),
+                        obj.optBoolean("selected", true),
+                        obj.optBoolean("sent", false),
+                        obj.optString("sentVia", "")
+                    )
+                )
             }
             onlyLabeled.isChecked = prefs.getBoolean(KEY_ONLY_LABELED, true)
             intervalEdit.setText(prefs.getString(KEY_INTERVAL, "3") ?: "3")

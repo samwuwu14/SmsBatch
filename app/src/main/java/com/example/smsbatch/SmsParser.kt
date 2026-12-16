@@ -9,8 +9,14 @@ data class ParsedSms(
     var selected: Boolean = true
 )
 
-/** 一条 APP 内短信草稿，可编辑、删除、单独发送。 */
-data class DraftItem(var phone: String, var content: String)
+/** 一条 APP 内短信草稿，可编辑、勾选、发送或跳转系统短信。 */
+data class DraftItem(
+    var phone: String,
+    var content: String,
+    var selected: Boolean = true,
+    var sent: Boolean = false,
+    var sentVia: String = ""
+)
 
 /**
  * 按电话号码切分文本并清洗内容。
