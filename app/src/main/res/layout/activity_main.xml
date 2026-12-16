@@ -175,7 +175,7 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:background="@drawable/bg_primary_button"
-                android:text="直接发送"
+                android:text="发送勾选草稿"
                 android:textColor="#FFFFFF"
                 android:textSize="14sp" />
 
@@ -229,7 +229,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="说明：草稿可编辑、删除或发送；直发前会检查飞行模式和 SIM 状态。指定卡失败请换默认卡重试，用「测试发送」可确认实际发卡。"
+            android:text="说明：每条草稿可点「发送」（APP 内发）、「跳转发送」（系统短信）、「删除」；勾选后可一起发送。发过的按钮会变灰。记录只保存提交结果，不获取对方是否收到。"
             android:textColor="@color/hint"
             android:textSize="12sp" />
 
