@@ -9,7 +9,7 @@ data class ParsedSms(
     var selected: Boolean = true
 )
 
-/** 一条 APP 内短信草稿，可编辑、勾选、发送或跳转系统短信。 */
+/** 一条解析后的短信，可编辑、勾选、APP 内发送或跳转系统短信。 */
 data class DraftItem(
     var phone: String,
     var content: String,
